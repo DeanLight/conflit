@@ -48,21 +48,66 @@ T = TypeVar("T", bound=BaseModel)
 # ## Dotted-key override parsing
 
 # %%
+def split_dotted_key(key: str) -> list[str]:
+    """Split ``a.b.c`` into keys at each dot, except inside double quotes.
+
+    A double-quoted segment is one key, dots and all:
+    ``namespaces."task.reader".syscalls`` â ``["namespaces", "task.reader", "syscalls"]``.
+    Raises ``ValueError`` for an unclosed quote, an empty key, or a quote that
+    does not start a key or is not followed by a dot.
+    """
+    keys: list[str] = []
+    i = 0
+    while True:
+        if key.startswith('"', i):
+            end = key.find('"', i + 1)
+            if end < 0:
+                raise ValueError(f"override key {key!r}: the quote at character {i + 1} is not closed")
+            segment, i = key[i + 1:end], end + 1
+            if i < len(key) and key[i] != ".":
+                raise ValueError(f"override key {key!r}: a quoted key must be followed by a dot or '='")
+        else:
+            end = key.find(".", i)
+            end = len(key) if end < 0 else end
+            segment, i = key[i:end], end
+            if '"' in segment:
+                raise ValueError(f"override key {key!r}: a quote must start a key")
+        if not segment:
+            raise ValueError(f"override key {key!r}: a key between two dots is empty")
+        keys.append(segment)
+        if i == len(key):
+            return keys
+        i += 1
+
+
+def _split_override(arg: str) -> tuple[str, str]:
+    """``key=value`` split at the first ``=`` outside double quotes."""
+    quoted = False
+    for i, ch in enumerate(arg):
+        if ch == '"':
+            quoted = not quoted
+        elif ch == "=" and not quoted:
+            return arg[:i], arg[i + 1:]
+    raise ValueError(f"override {arg!r} is not in key=value form")
+
+
 def parse_dotted_overrides(args: Iterable[str]) -> dict[str, Any]:
     """Parse ``["key=value", "a.b=value"]`` into a nested dict.
 
     Values are YAML-parsed so booleans, ints, floats, and ``null`` round-trip
     correctly (e.g. ``enable=false`` → ``False``). Plain strings are unchanged.
+    A double-quoted key segment keeps its dots: ``ns."a.b".k=1`` sets
+    ``{"ns": {"a.b": {"k": 1}}}``.
     """
     result: dict[str, Any] = {}
     for arg in args:
-        key, sep, value = arg.partition("=")
-        if not sep:
-            raise ValueError(f"override {arg!r} is not in key=value form")
-        parts = key.strip().split(".")
+        key, value = _split_override(arg)
+        parts = split_dotted_key(key.strip())
         d = result
         for part in parts[:-1]:
             d = d.setdefault(part, {})
+            if not isinstance(d, dict):
+                raise ValueError(f"override {arg!r}: {part} is already set to a value")
         d[parts[-1]] = yaml.safe_load(value.strip())
     return result
 
@@ -82,6 +127,25 @@ if test():
         "x": None,
     }
     assert parse_dotted_overrides([]) == {}
+    # A quoted segment is one key, dots and all.
+    assert parse_dotted_overrides(['namespaces."task.reader".syscalls=[fs]']) == {
+        "namespaces": {"task.reader": {"syscalls": ["fs"]}}
+    }
+    assert split_dotted_key('"a.b"') == ["a.b"]
+    assert parse_dotted_overrides(['"k=v".x=1']) == {"k=v": {"x": 1}}
+    for bad in ['a."b=1', "a..b=1", 'a.b"c"=1', '"a"b=1']:
+        try:
+            parse_dotted_overrides([bad])
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(bad)
+    try:
+        parse_dotted_overrides(["a=1", "a.b=2"])
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("a value then a key under it")
 
 
 # %% [markdown]
