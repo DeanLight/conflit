@@ -21,14 +21,16 @@
 # - compose expansion into `(namespace, yaml_obj)` records
 # - recursive merge semantics
 # - optional Pydantic validation
-# - top-level `load(...)`
+# - top-level `load(...)`, of one file or of a list of sources composed in order
+# - `MemoryFile`: a YAML file held in memory, with a name its errors use
 
 # %%
 from __future__ import annotations
 
 import copy
 import logging
-from collections.abc import Mapping
+import os
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -37,7 +39,7 @@ from typing import Any, TypeVar
 import structlog
 import yaml
 from juplit import test
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 from yaml.constructor import ConstructorError
 from yaml.nodes import MappingNode, SequenceNode
 
@@ -103,14 +105,46 @@ class YamlRootError(ValueError):
     """YAML root must be a mapping."""
 
 
+def _require_mapping(raw: Any, name: str | Path) -> dict[str, Any]:
+    if raw is None:
+        raise YamlRootError(f"{name}: YAML root is empty (expected mapping)")
+    if not isinstance(raw, dict):
+        raise YamlRootError(f"{name}: YAML root must be a mapping, got {type(raw).__name__}")
+    return raw
+
+
 def read_yaml_strict(path: Path) -> dict[str, Any]:
     """Load YAML and require a mapping at the document root."""
-    raw = load_yaml_path(path)
-    if raw is None:
-        raise YamlRootError(f"{path}: YAML root is empty (expected mapping)")
-    if not isinstance(raw, dict):
-        raise YamlRootError(f"{path}: YAML root must be a mapping, got {type(raw).__name__}")
-    return raw
+    return _require_mapping(load_yaml_path(path), path)
+
+
+@dataclass(frozen=True, slots=True)
+class MemoryFile:
+    """A YAML file held in memory: `MemoryFile("task_override.yaml", "namespaces: ...")`.
+
+    It loads as a file on disk would. `name` is what an error names it by. Its `_compose` entries and any relative
+    path in them resolve against `base_dir` (default: the working directory when it is loaded), as a file's resolve
+    against the directory it sits in.
+    """
+
+    name: str
+    text: str
+    base_dir: str | os.PathLike | None = None
+
+    @property
+    def directory(self) -> Path:
+        """The directory its relative `_compose` entries resolve against."""
+        return Path(self.base_dir if self.base_dir is not None else Path.cwd()).resolve()
+
+    def read(self) -> dict[str, Any]:
+        """Its YAML, with conflit tags, as a mapping; a syntax error or a root that is not a mapping names it."""
+        loader = ConflitLoader(self.text)
+        loader.name = self.name                # a syntax error's mark names the memory file, not "<unicode string>"
+        try:
+            raw = loader.get_single_data()
+        finally:
+            loader.dispose()
+        return _require_mapping(raw, self.name)
 
 
 if test():
@@ -138,6 +172,18 @@ if test():
         path = Path(tmp_s) / "simple.yaml"
         path.write_text("value: 1\n", encoding="utf-8")
         assert read_yaml_strict(path) == {"value": 1}
+
+if test():
+    assert MemoryFile("m.yaml", "items: !append [a]\n").read() == {"items": TaggedAppend(["a"])}
+    for text, message in [("a: [1\n", 'in "m.yaml", line 2'), ("- a\n", "m.yaml: YAML root must be a mapping"),
+                          ("", "m.yaml: YAML root is empty")]:
+        try:
+            MemoryFile("m.yaml", text).read()
+            raise AssertionError(text)
+        except yaml.YAMLError as e:
+            assert message in str(e), str(e)
+        except YamlRootError as e:
+            assert message in str(e), str(e)
 
 
 NamespaceDoc = tuple[str, dict[str, Any]]
@@ -175,11 +221,59 @@ def _parse_compose_entry(entry: Any, compose_key: str) -> tuple[str, str]:
     )
 
 
+Source = str | os.PathLike | MemoryFile
+"""A YAML file on disk, by its path, or a `MemoryFile`."""
+
+SourcedDoc = tuple[str, dict[str, Any], str]
+"""`(namespace, yaml_obj, origin)`: origin names the file that wrote the payload (a path, or a memory file's name)."""
+
+
+def _expand(source: Path | MemoryFile, *, compose_key: str, stack: tuple[Path | str, ...]) -> list[SourcedDoc]:
+    """`load_namespaces`, with each record's origin."""
+    if isinstance(source, MemoryFile):
+        key: Path | str = f"<memory {source.name}>"
+        directory, name = source.directory, source.name
+    else:
+        key = source.resolve()
+        directory, name = key.parent, str(key)
+    if key in stack:
+        cycle = [*(str(p) for p in stack), str(key)]
+        raise ValueError(f"YAML compose cycle detected involving {cycle!r}")
+
+    raw = source.read() if isinstance(source, MemoryFile) else read_yaml_strict(key)
+    docs: list[SourcedDoc] = []
+    raw_compose = raw.get(compose_key)
+    if raw_compose is not None:
+        if not isinstance(raw_compose, list):
+            raise TypeError(f"{name}: {compose_key} must be a list")
+        for entry in raw_compose:
+            try:
+                include_str, namespace = _parse_compose_entry(entry, compose_key)
+            except TypeError as exc:
+                raise TypeError(f"{name}: {exc}") from None
+            include_abs = Path(include_str)
+            include_abs = include_abs.resolve() if include_abs.is_absolute() else (directory / include_str).resolve()
+            if not include_abs.is_file():
+                raise FileNotFoundError(f"{name}: {compose_key} names {include_str}, which is not a file "
+                                        f"({include_abs})")
+            child_docs = _expand(include_abs, compose_key=compose_key, stack=(*stack, key))
+            if namespace == ".":
+                docs.extend(child_docs)
+            else:
+                # Wrap every child namespace under the declared namespace prefix.
+                for child_ns, payload, origin in child_docs:
+                    combined = namespace if child_ns == "." else f"{namespace}.{child_ns}"
+                    docs.append((combined, payload, origin))
+
+    docs.append((".", {k: v for k, v in raw.items() if k != compose_key}, name))
+    return docs
+
+
 def load_namespaces(
-    path: Path,
+    path: Path | MemoryFile,
     *,
     compose_key: str = "_compose",
-    stack: tuple[Path, ...] = (),
+    stack: tuple[Path | str, ...] = (),
 ) -> list[NamespaceDoc]:
     """
     Load one YAML and expand `_compose` into ordered `(namespace, yaml_obj)` records.
@@ -195,40 +289,30 @@ def load_namespaces(
     Resolution is depth-first and cycle-checked. Namespace `"."` means root merge.
 
     Args:
-        path: YAML file to load.
+        path: YAML file to load, or a `MemoryFile` (its `_compose` entries resolve against its `base_dir`).
         compose_key: Key containing compose entries (defaults to `_compose`).
         stack: Internal recursion chain used for cycle detection.
 
     Returns:
         Ordered list of namespace/object pairs to merge.
     """
-    canon = path.resolve()
-    if canon in stack:
-        cycle = [*(str(p) for p in stack), str(canon)]
-        raise ValueError(f"YAML compose cycle detected involving {cycle!r}")
+    source = path if isinstance(path, MemoryFile) else Path(path)
+    return [(ns, payload) for ns, payload, _ in _expand(source, compose_key=compose_key, stack=stack)]
 
-    raw = read_yaml_strict(canon)
-    docs: list[NamespaceDoc] = []
-    raw_compose = raw.get(compose_key)
-    if raw_compose is not None:
-        if not isinstance(raw_compose, list):
-            raise TypeError(f"{compose_key} must be a list")
-        for entry in raw_compose:
-            include_str, namespace = _parse_compose_entry(entry, compose_key)
-            include_abs = Path(include_str)
-            include_abs = (
-                include_abs.resolve() if include_abs.is_absolute() else (canon.parent / include_str).resolve()
-            )
-            child_docs = load_namespaces(include_abs, compose_key=compose_key, stack=(*stack, canon))
-            if namespace == ".":
-                docs.extend(child_docs)
-            else:
-                # Wrap every child namespace under the declared namespace prefix.
-                for child_ns, payload in child_docs:
-                    combined = namespace if child_ns == "." else f"{namespace}.{child_ns}"
-                    docs.append((combined, payload))
 
-    docs.append((".", {k: v for k, v in raw.items() if k != compose_key}))
+def expand_sources(sources: Source | Sequence[Source], *, compose_key: str = "_compose") -> list[SourcedDoc]:
+    """The `(namespace, yaml_obj, origin)` records of `sources` in order: one source, or a list composed as if a
+    file listed them in its `_compose`, the later over the earlier."""
+    if isinstance(sources, (str, os.PathLike, MemoryFile)):
+        sources = [sources]
+    if not sources:
+        raise ValueError("no config sources: give a path, a MemoryFile, or a list of them")
+    docs: list[SourcedDoc] = []
+    for source in sources:
+        if not isinstance(source, (str, os.PathLike, MemoryFile)):
+            raise TypeError(f"a config source is a path or a MemoryFile, got {type(source).__name__}")
+        docs.extend(_expand(source if isinstance(source, MemoryFile) else Path(source),
+                            compose_key=compose_key, stack=()))
     return docs
 
 
@@ -377,13 +461,17 @@ def merge_yamls(namespaces: list[NamespaceDoc]) -> dict[str, Any]:
     """
     merged: dict[str, Any] = {}
     for namespace, payload in namespaces:
-        if not isinstance(namespace, str):
-            raise TypeError("namespace must be a string")
-        clean_ns = namespace.strip() or "."
-        if clean_ns != "." and any(seg == "" for seg in clean_ns.split(".")):
-            raise ValueError(f"namespace contains empty segment: {namespace!r}")
-        _merge_dict(merged, _nest_namespace(clean_ns, payload))
+        _merge_namespace(merged, namespace, payload)
     return merged
+
+
+def _merge_namespace(merged: dict[str, Any], namespace: str, payload: Mapping[str, Any]) -> None:
+    if not isinstance(namespace, str):
+        raise TypeError("namespace must be a string")
+    clean_ns = namespace.strip() or "."
+    if clean_ns != "." and any(seg == "" for seg in clean_ns.split(".")):
+        raise ValueError(f"namespace contains empty segment: {namespace!r}")
+    _merge_dict(merged, _nest_namespace(clean_ns, payload))
 
 
 if test():
@@ -407,6 +495,43 @@ if test():
         )
         result = load_namespaces(t / "main.yaml")
         assert merge_yamls(result) == {"hardware": {"gpu": "a100", "count": 8}, "a": 1}
+
+
+def merge_sourced(docs: list[SourcedDoc]) -> dict[str, Any]:
+    """`merge_yamls` of sourced records; a record that cannot merge (an `!append` onto a mapping, an unknown
+    `_conflit` strategy) is refused by its origin's name."""
+    merged: dict[str, Any] = {}
+    for namespace, payload, origin in docs:
+        try:
+            _merge_namespace(merged, namespace, payload)
+        except (TypeError, ValueError) as exc:
+            raise type(exc)(f"{origin}: {exc}") from None
+    return merged
+
+
+def _peel(value: Any) -> Any:
+    return peel_merge_strategy(value)[1] if isinstance(value, (TaggedOverride, TaggedAppend, dict)) else value
+
+
+def source_of(docs: list[SourcedDoc], loc: Sequence[str | int]) -> str | None:
+    """The origin of the last record that sets the longest prefix of the key path `loc` (a validation error's
+    `loc`), or None when no record sets its first key."""
+    best, best_depth = None, 0
+    for namespace, payload, origin in docs:
+        node: Any = _nest_namespace(namespace.strip() or ".", payload)
+        depth = 0
+        for key in loc:
+            node = _peel(node)
+            if isinstance(node, dict) and key in node:
+                node = node[key]
+            elif isinstance(node, list) and isinstance(key, int) and -len(node) <= key < len(node):
+                node = node[key]
+            else:
+                break
+            depth += 1
+        if depth and depth >= best_depth:
+            best, best_depth = origin, depth
+    return best
 
 
 def strip_conflit_markers(obj: Any) -> Any:
@@ -441,14 +566,14 @@ def yaml_validate(obj: Mapping[str, Any], config_cls: type[T]) -> T:
 
 
 def load(
-    config_file: Path,
+    config_file: Source | Sequence[Source],
     *,
     compose_key: str = "_compose",
     overrides: Mapping[str, Any] | None = None,
     schema: type[T] | None = None,
     **kwargs: Any,
 ) -> dict[str, Any] | T:
-    """Load, compose, merge, and optionally validate a YAML config file.
+    """Load, compose, merge, and optionally validate a YAML config file, or a list of sources.
 
     The three-phase pipeline is:
 
@@ -459,12 +584,17 @@ def load(
     3. **Validate** (optional) — pass the merged dict through a Pydantic model.
 
     Args:
-        config_file: Path to the top-level YAML file (may contain ``_compose``).
+        config_file: Path to the top-level YAML file (may contain ``_compose``), a
+            ``MemoryFile``, or a list of them. A list composes in order, as if one
+            file listed them in its ``_compose``: each later source lays over the
+            earlier ones.
         compose_key: Key used to declare composed files (default ``_compose``).
         overrides: Optional mapping applied as a final override layer on top of
             the composed result.
         schema: Pydantic model class.  When supplied, the merged dict is
             validated and the model instance is returned instead of a plain dict.
+            A validation error carries a note per error naming the source that
+            set the key (``e.__notes__``).
         **kwargs: Accepts ``as_`` and ``as`` as legacy aliases for ``schema``.
 
     Returns:
@@ -480,13 +610,20 @@ def load(
         unknown = ", ".join(sorted(kwargs))
         raise TypeError(f"Unexpected keyword argument(s): {unknown}")
 
-    docs = load_namespaces(Path(config_file), compose_key=compose_key)
+    docs = expand_sources(config_file, compose_key=compose_key)
     if overrides:
-        docs.append((".", dict(overrides)))
-    clean = strip_conflit_markers(merge_yamls(docs))
+        docs.append((".", dict(overrides), "overrides"))
+    clean = strip_conflit_markers(merge_sourced(docs))
     if schema is None:
         return clean
-    return yaml_validate(clean, schema)
+    try:
+        return yaml_validate(clean, schema)
+    except ValidationError as exc:
+        for error in exc.errors():
+            origin = source_of(docs, error["loc"])
+            if origin is not None:
+                exc.add_note(f"{'.'.join(map(str, error['loc']))}: set in {origin}")
+        raise
 
 
 # %%
@@ -592,3 +729,120 @@ features: !append
         loaded_via_legacy = load(t / "experiment.yaml", **{"as_": _ExperimentCfgFull})
         assert loaded_via_legacy == loaded
 
+
+# %% [markdown]
+# ## A list of sources, and files held in memory
+#
+# `load` takes a list of sources, paths and `MemoryFile`s, and composes them in order, as if one file listed them in
+# its `_compose`. A small `MemoryFile` laid over a file on disk changes one namespace and leaves the rest as the file
+# set it; `!override` and `!append` work in it as in any file.
+
+# %%
+if test():
+    import tempfile
+
+    from IPython.display import display
+
+    with tempfile.TemporaryDirectory() as tmp_s:
+        base = Path(tmp_s) / "base.yaml"
+        base.write_text(
+            """
+namespaces:
+  task: {syscalls: [llm, fs], depth: 2}
+  task.reader: {syscalls: [llm, fs]}
+features: [a]
+""",
+            encoding="utf-8",
+        )
+        narrow = MemoryFile(
+            "task_override.yaml",
+            """
+namespaces:
+  task.reader:
+    syscalls: !override [llm]
+  task: {depth: 3}
+features: !append [b]
+""",
+        )
+        merged = load([base, narrow])
+        assert merged == {
+            "namespaces": {"task": {"syscalls": ["llm", "fs"], "depth": 3}, "task.reader": {"syscalls": ["llm"]}},
+            "features": ["a", "b"],
+        }
+        assert load([str(base), narrow]) == merged                         # a path may be a str
+        assert load([base]) == load(base)                                  # a list of one is the file
+        display(merged)
+
+# %% [markdown]
+# A `MemoryFile` may `_compose` files on disk. Its relative entries resolve against its `base_dir`, as a file's resolve
+# against its own directory; without one, against the working directory.
+
+# %%
+if test():
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmp_s:
+        t = Path(tmp_s)
+        (t / "base.yaml").write_text("model: {layers: 6, dim: 512}\n", encoding="utf-8")
+        (t / "hw.yaml").write_text("gpu: a100\n", encoding="utf-8")
+        top = MemoryFile("experiment.yaml", "_compose: [base.yaml, {hardware: hw.yaml}]\nmodel: {layers: 12}\n",
+                         base_dir=t)
+        assert load(top) == {"model": {"layers": 12, "dim": 512}, "hardware": {"gpu": "a100"}}
+        assert load_namespaces(top) == [(".", {"model": {"layers": 6, "dim": 512}}), ("hardware", {"gpu": "a100"}),
+                                        (".", {"model": {"layers": 12}})]
+        cwd = Path.cwd()
+        os.chdir(t)
+        try:
+            assert load(MemoryFile("e.yaml", "_compose: [base.yaml]\n")) == {"model": {"layers": 6, "dim": 512}}
+        finally:
+            os.chdir(cwd)
+        display(load(top))
+
+# %% [markdown]
+# An error names the memory file by its name: a YAML syntax error, a bad `_compose` entry or a missing file it composes,
+# a value that cannot merge, and, under a schema, the key the schema refuses (a note on the validation error).
+
+# %%
+if test():
+    import tempfile
+
+    from pydantic import BaseModel as PBM
+    from pydantic import ConfigDict
+
+    class _Ns(PBM):
+        model_config = ConfigDict(extra="forbid")
+        syscalls: list[str]
+
+    class _Cfg(PBM):
+        model_config = ConfigDict(extra="forbid")
+        namespaces: dict[str, _Ns]
+
+    with tempfile.TemporaryDirectory() as tmp_s:
+        base = Path(tmp_s) / "base.yaml"
+        base.write_text("namespaces:\n  task: {syscalls: [llm]}\n", encoding="utf-8")
+        refusals = {
+            "syntax": (MemoryFile("o.yaml", "namespaces: [\n"), yaml.YAMLError, 'in "o.yaml", line 2'),
+            "compose entry": (MemoryFile("o.yaml", "_compose: [{a: 1, b: 2}]\n"), TypeError, "o.yaml: _compose dict"),
+            "missing file": (MemoryFile("o.yaml", "_compose: [nowhere.yaml]\n", base_dir=tmp_s), FileNotFoundError,
+                             "o.yaml: _compose names nowhere.yaml, which is not a file"),
+            "cannot merge": (MemoryFile("o.yaml", "namespaces: !append [x]\n"), TypeError,
+                             "o.yaml: append at 'namespaces': base must be list or absent"),
+        }
+        for what, (memory, error, message) in refusals.items():
+            try:
+                load([base, memory])
+                raise AssertionError(f"{what} is refused")
+            except error as e:
+                assert message in str(e), (what, str(e))
+
+        bad_key = MemoryFile("task_override.yaml", "namespaces:\n  task: {syscals: [fs]}\n")
+        try:
+            load([base, bad_key], schema=_Cfg)
+            raise AssertionError("an unknown key is refused")
+        except ValidationError as e:
+            assert "namespaces.task.syscals: set in task_override.yaml" in e.__notes__, e.__notes__
+            display(e.__notes__)
+        docs = expand_sources([base, bad_key])
+        assert source_of(docs, ("namespaces", "task", "syscalls")) == str(base.resolve())
+        assert source_of(docs, ("namespaces", "task")) == "task_override.yaml"     # the last to set it
+        assert source_of(docs, ("nothing",)) is None

@@ -6,6 +6,8 @@
     options:
       members:
         - load
+        - MemoryFile
+        - show_yaml
         - Context
         - TrackedVar
 
@@ -29,7 +31,10 @@ The full pipeline implementation lives in `conflit.config`:
     options:
       members:
         - load_namespaces
+        - expand_sources
         - merge_yamls
+        - merge_sourced
+        - source_of
         - yaml_validate
 
 ## Context groups
