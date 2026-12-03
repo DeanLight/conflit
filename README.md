@@ -42,6 +42,15 @@ cfg = load(Path("experiment.yaml"), schema=OrionConfig)
 cfg.model.num_layers  # 12 — typed, validated
 ```
 
+A list of sources composes in order, the later over the earlier. A `MemoryFile` is a YAML file held in memory, for an override that is too small for its own file:
+
+```python
+from conflit import MemoryFile
+
+cfg = load([Path("experiment.yaml"), MemoryFile("short.yaml", "model:\n  num_layers: 2\n")])
+cfg["model"]  # {"num_layers": 2, "hidden_dim": 512}
+```
+
 See [`examples/`](https://github.com/DeanLight/conflit/tree/main/examples) for the full walkthrough and [`docs/`](https://github.com/DeanLight/conflit/tree/main/docs) for the configuration model reference.
 
 ## Install

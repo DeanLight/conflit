@@ -33,6 +33,8 @@ from typing import Any, TextIO
 import yaml
 from juplit import test
 
+from conflit.config import MemoryFile
+
 BACKGROUND = "dark"           # the palette of the 16 standard ANSI colours, which every theme maps to its own shades
 
 
@@ -64,12 +66,14 @@ def highlight_yaml(text: str, *, bg: str = BACKGROUND) -> str:
     return coloured if text.endswith("\n") else coloured.rstrip("\n")
 
 
-def show_yaml(source: str | os.PathLike | Mapping[str, Any] | Sequence[Any], *, file: TextIO | None = None,
-              color: bool | None = None, bg: str = BACKGROUND) -> None:
+def show_yaml(source: str | os.PathLike | MemoryFile | Mapping[str, Any] | Sequence[Any], *,
+              file: TextIO | None = None, color: bool | None = None, bg: str = BACKGROUND) -> None:
     """Print YAML, in colour where it can be read in colour. A path (a str with no newline, or a PathLike) is read as
-    written, comments kept; a str with a newline is YAML text; a mapping or a list is dumped first (yaml.safe_dump,
-    keys in their order). color=None asks wants_color(file)."""
-    if isinstance(source, os.PathLike) or (isinstance(source, str) and "\n" not in source):
+    written, comments kept; a MemoryFile prints its text; a str with a newline is YAML text; a mapping or a list is
+    dumped first (yaml.safe_dump, keys in their order). color=None asks wants_color(file)."""
+    if isinstance(source, MemoryFile):
+        text = source.text
+    elif isinstance(source, os.PathLike) or (isinstance(source, str) and "\n" not in source):
         text = Path(source).read_text()
     elif isinstance(source, str):
         text = source
@@ -93,6 +97,10 @@ if test():
     out = io.StringIO()
     show_yaml(text, file=out, color=False)
     assert out.getvalue() == text                                        # plain when colour is off
+
+    out = io.StringIO()
+    show_yaml(MemoryFile("override.yaml", text), file=out, color=False)
+    assert out.getvalue() == text                                        # a memory file prints its text
 
     out = io.StringIO()
     show_yaml({"b": 1, "a": [1, 2]}, file=out, color=False)

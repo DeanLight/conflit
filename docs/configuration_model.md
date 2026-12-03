@@ -138,6 +138,45 @@ behaviour — which is the main reason to reach for `schema=` in production code
 
 ---
 
+## A list of sources, and `MemoryFile`
+
+`load()` also takes a list of sources, each a path or a `MemoryFile`. They
+compose in order, as if one file listed them in its `_compose`: each later
+source lays over the earlier ones, with the same deep merge, `!override` and
+`!append`.
+
+A `MemoryFile` is a YAML file held in memory, with a name. It is the way to
+change one part of a config in a notebook or a test without writing a file:
+
+```python
+from pathlib import Path
+from conflit import MemoryFile, load, show_yaml
+
+override = MemoryFile("short_run.yaml", """
+training:
+  max_epochs: 1
+features: !append
+  - debug_logging
+""")
+show_yaml(override)
+cfg = load([Path("experiment.yaml"), override], schema=AppConfig)
+```
+
+A `MemoryFile` may `_compose` files on disk. Its relative entries resolve
+against `base_dir` (default: the working directory), as a file's resolve
+against its own directory:
+
+```python
+top = MemoryFile("top.yaml", "_compose: [base.yaml]\nrun_name: quick\n", base_dir="examples")
+```
+
+An error names a `MemoryFile` by its name: a YAML syntax error, a bad
+`_compose` entry, a value that cannot merge. Under `schema=`, the Pydantic
+`ValidationError` carries a note per error that names the source that set the
+key (`namespaces.task.syscals: set in short_run.yaml`).
+
+---
+
 ## Programmatic overrides
 
 The `overrides` parameter applies an additional dict on top of the composed

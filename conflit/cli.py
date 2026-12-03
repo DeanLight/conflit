@@ -39,7 +39,7 @@ from cyclopts import App, Parameter
 from juplit import test
 from pydantic import BaseModel
 
-from conflit.config import load, merge_yamls
+from conflit.config import Source, load, merge_yamls
 
 T = TypeVar("T", bound=BaseModel)
 
@@ -190,7 +190,7 @@ if test():
 
 # %%
 def load_cli_config(
-    main_config: Path,
+    main_config: Source | list[Source],
     *,
     set_: Iterable[str] = (),
     schema: type[T] | None = None,
@@ -211,7 +211,8 @@ def load_cli_config(
     YAML stack itself.
 
     Args:
-        main_config: Path to the top-level YAML config.
+        main_config: Path to the top-level YAML config, a ``MemoryFile``, or a list of
+            them composed in order (see :func:`conflit.load`).
         set_: Iterable of ``"key=value"`` or ``"a.b=value"`` strings from a
             ``--set`` flag. Values are YAML-parsed.
         schema: Optional Pydantic model for validation.
