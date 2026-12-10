@@ -155,3 +155,26 @@ def test_pydantic_validation() -> None:
             "wandb_logging",
         ],
     )
+
+
+def test_show_yaml_shows_the_example_file_as_written() -> None:
+    """show_yaml keeps the file byte for byte; keys= keeps a key with its comment above it."""
+    import conflit
+
+    path = Path("examples/experiment.yaml")
+    assert str(conflit.show_yaml(path)) == path.read_text(encoding="utf-8")
+    part = conflit.show_yaml(path, keys=["experiment"])
+    assert str(part).startswith("# Experiment-level metadata")
+    assert "features" not in str(part)
+    assert part._repr_markdown_().startswith("**experiment.yaml: experiment**\n\n```yaml\n")
+
+
+def test_show_loaded_shows_what_load_returns() -> None:
+    """show_loaded's YAML parses back to load's result, in the merge's key order."""
+    import yaml
+
+    import conflit
+
+    shown = conflit.show_loaded(EXPERIMENT)
+    assert yaml.safe_load(str(shown)) == conflit.load(EXPERIMENT)
+    assert list(yaml.safe_load(str(shown))) == list(conflit.load(EXPERIMENT))

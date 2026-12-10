@@ -8,6 +8,9 @@
         - load
         - Context
         - TrackedVar
+        - show_yaml
+        - show_loaded
+        - ShownYaml
 
 ## CLI
 
@@ -41,3 +44,14 @@ See the [Context Groups guide](contextgroup.md) for an introduction. Reference:
       members:
         - Context
         - TrackedVar
+
+## Showing YAML
+
+See the [Showing YAML guide](show_yaml.md) for an introduction. Reference:
+
+::: conflit.show
+    options:
+      members:
+        - show_yaml
+        - show_loaded
+        - ShownYaml

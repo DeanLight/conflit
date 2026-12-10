@@ -61,5 +61,6 @@ nav:
   - Getting Started: getting_started.md
   - Configuration Model: configuration_model.md
   - Context Groups: contextgroup.md
+  - Showing YAML: show_yaml.md
   - CLI: cli.md
   - API Reference: api.md
