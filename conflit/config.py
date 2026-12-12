@@ -28,6 +28,7 @@
 from __future__ import annotations
 
 import copy
+import glob
 import logging
 import os
 from collections.abc import Mapping, Sequence
@@ -199,6 +200,7 @@ def _parse_compose_entry(entry: Any, compose_key: str) -> tuple[str, str]:
           - base.yaml                 # merged at root
           - hardware: hardware.yaml   # merged under "hardware"
           - infra.storage: db.yaml    # merged under "infra.storage"
+          - parts/**                  # every YAML file under parts/, in sorted order
     """
     if isinstance(entry, str):
         return entry, "."
@@ -228,6 +230,29 @@ SourcedDoc = tuple[str, dict[str, Any], str]
 """`(namespace, yaml_obj, origin)`: origin names the file that wrote the payload (a path, or a memory file's name)."""
 
 
+GLOB_CHARS = frozenset("*?[")
+YAML_SUFFIXES = (".yaml", ".yml")
+
+
+def _compose_targets(include: str, directory: Path, *, name: str, compose_key: str,
+                     skip: Path | str) -> list[Path]:
+    """The files one `_compose` entry names: its one file, or, for a glob (`parts/*.yaml`, `parts/**`), every YAML
+    file it matches, in sorted order. `**` matches any depth of directories. A glob skips the composing file itself.
+    A path that is not a file, or a glob that matches no YAML file, is a FileNotFoundError naming the entry."""
+    if not GLOB_CHARS & set(include):
+        target = Path(include)
+        target = target.resolve() if target.is_absolute() else (directory / include).resolve()
+        if not target.is_file():
+            raise FileNotFoundError(f"{name}: {compose_key} names {include}, which is not a file ({target})")
+        return [target]
+    pattern = include if Path(include).is_absolute() else str(directory / include)
+    found = sorted({Path(p).resolve() for p in glob.glob(pattern, recursive=True)
+                    if Path(p).is_file() and Path(p).suffix in YAML_SUFFIXES} - {skip})
+    if not found:
+        raise FileNotFoundError(f"{name}: {compose_key} names {include}, which matches no YAML file ({pattern})")
+    return found
+
+
 def _expand(source: Path | MemoryFile, *, compose_key: str, stack: tuple[Path | str, ...]) -> list[SourcedDoc]:
     """`load_namespaces`, with each record's origin."""
     if isinstance(source, MemoryFile):
@@ -251,19 +276,16 @@ def _expand(source: Path | MemoryFile, *, compose_key: str, stack: tuple[Path | 
                 include_str, namespace = _parse_compose_entry(entry, compose_key)
             except TypeError as exc:
                 raise TypeError(f"{name}: {exc}") from None
-            include_abs = Path(include_str)
-            include_abs = include_abs.resolve() if include_abs.is_absolute() else (directory / include_str).resolve()
-            if not include_abs.is_file():
-                raise FileNotFoundError(f"{name}: {compose_key} names {include_str}, which is not a file "
-                                        f"({include_abs})")
-            child_docs = _expand(include_abs, compose_key=compose_key, stack=(*stack, key))
-            if namespace == ".":
-                docs.extend(child_docs)
-            else:
-                # Wrap every child namespace under the declared namespace prefix.
-                for child_ns, payload, origin in child_docs:
-                    combined = namespace if child_ns == "." else f"{namespace}.{child_ns}"
-                    docs.append((combined, payload, origin))
+            for include_abs in _compose_targets(include_str, directory, name=name, compose_key=compose_key,
+                                                skip=key):
+                child_docs = _expand(include_abs, compose_key=compose_key, stack=(*stack, key))
+                if namespace == ".":
+                    docs.extend(child_docs)
+                else:
+                    # Wrap every child namespace under the declared namespace prefix.
+                    for child_ns, payload, origin in child_docs:
+                        combined = namespace if child_ns == "." else f"{namespace}.{child_ns}"
+                        docs.append((combined, payload, origin))
 
     docs.append((".", {k: v for k, v in raw.items() if k != compose_key}, name))
     return docs
@@ -285,6 +307,7 @@ def load_namespaces(
           - base.yaml                   # merged at root
           - hardware: hardware.yaml     # merged under "hardware"
           - infra.storage: db.yaml      # merged under "infra.storage"
+          - parts/**                    # every YAML file under parts/, in sorted order
 
     Resolution is depth-first and cycle-checked. Namespace `"."` means root merge.
 
@@ -338,6 +361,38 @@ if test():
         )
         result = load_namespaces(t / "main.yaml")
         assert result == [("hardware", {"gpu": "a100", "count": 8}), (".", {"a": 1})]
+
+
+# %% [markdown]
+# A `_compose` entry may be a glob. `parts/**` composes every YAML file under `parts/`, at any depth, and
+# `parts/*.yaml` the YAML files directly in it. The files compose in sorted order, so a later file lays over an
+# earlier one. A glob that matches no YAML file is refused, as a missing file is.
+
+# %%
+if test():
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmp_s:
+        t = Path(tmp_s)
+        (t / "parts" / "deep").mkdir(parents=True)
+        (t / "parts" / "b.yaml").write_text("b: 2\n", encoding="utf-8")
+        (t / "parts" / "a.yaml").write_text("a: 1\nb: 1\n", encoding="utf-8")
+        (t / "parts" / "deep" / "c.yml").write_text("c: 3\n", encoding="utf-8")
+        (t / "parts" / "notes.txt").write_text("not YAML\n", encoding="utf-8")
+        (t / "main.yaml").write_text("_compose: [parts/**, {flat: parts/*.yaml}]\nd: 4\n", encoding="utf-8")
+        result = load_namespaces(t / "main.yaml")
+        assert result == [(".", {"a": 1, "b": 1}), (".", {"b": 2}), (".", {"c": 3}),
+                          ("flat", {"a": 1, "b": 1}), ("flat", {"b": 2}), (".", {"d": 4})], result
+        (t / "empty.yaml").write_text("_compose: [nothing/**]\n", encoding="utf-8")
+        try:
+            load_namespaces(t / "empty.yaml")
+            raise AssertionError("a glob that matches no YAML file is refused")
+        except FileNotFoundError as e:
+            assert str(e).startswith(f"{(t / 'empty.yaml').resolve()}: _compose names nothing/**, which matches no "
+                                     "YAML file"), str(e)
+        (t / "parts" / "all.yaml").write_text("_compose: ['*.yaml']\nz: 0\n", encoding="utf-8")
+        assert load_namespaces(t / "parts" / "all.yaml") == [(".", {"a": 1, "b": 1}), (".", {"b": 2}),
+                                                             (".", {"z": 0})]          # a glob skips its own file
 
 
 class MergeStrategy(StrEnum):

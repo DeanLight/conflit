@@ -20,6 +20,19 @@ _compose:
   - infra.storage: db.yaml       # all keys land under infra.storage.*
 ```
 
+An entry's path may be a glob. It composes every YAML file (`.yaml`, `.yml`)
+it matches, in sorted order, so a later file lays over an earlier one. `**`
+matches any depth of directories:
+
+```yaml
+_compose:
+  - parts/**                     # every YAML file under parts/, at any depth
+  - tools: tools/*.yaml          # the YAML files directly in tools/, under tools.*
+```
+
+A glob skips the file that declares it. A glob that matches no YAML file is
+refused, as a path that is not a file is.
+
 Resolution is depth-first and cycle-checked. Each loaded YAML contributes a
 `(namespace, payload)` pair — namespace `"."` means root merge. The current
 file's own keys are merged last, so it acts as the final override layer on top
