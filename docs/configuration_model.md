@@ -190,6 +190,25 @@ key (`namespaces.task.syscals: set in short_run.yaml`).
 
 ---
 
+## The files a load used
+
+`files_used()` takes what `load()` takes and lists every file the load reads,
+once each, in the order it reads them. Each file a `_compose` names comes
+before the file that names it, and a glob gives each file it matches. A file on
+disk is its resolved path, and a `MemoryFile` is its name:
+
+```python
+from conflit import files_used
+
+for f in files_used([Path("experiment.yaml"), override]):
+    print(f)
+```
+
+Use it to see what a config depends on. A setting that a new file adds through
+`_compose` shows here, beside the files you already know.
+
+---
+
 ## Programmatic overrides
 
 The `overrides` parameter applies an additional dict on top of the composed

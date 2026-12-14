@@ -901,3 +901,38 @@ if test():
         assert source_of(docs, ("namespaces", "task", "syscalls")) == str(base.resolve())
         assert source_of(docs, ("namespaces", "task")) == "task_override.yaml"     # the last to set it
         assert source_of(docs, ("nothing",)) is None
+
+# %% [markdown]
+# ## The files a load used
+#
+# `files_used` lists every file a load reads, in the order it reads them: each file a `_compose` names (a glob's
+# matches among them), then the file that names it, and each source of a list in turn. A file on disk is its resolved
+# path; a `MemoryFile` is its name. A file that two sources compose is listed once, where it is first read. A file a
+# config names in a plain value is not composed, so it is not listed.
+
+# %%
+def files_used(config_file: Source | Sequence[Source], *, compose_key: str = "_compose") -> list[str]:
+    """Every file `load(config_file)` reads, once each, in the order it reads them: a path for a file on disk, the
+    name for a `MemoryFile`."""
+    return list(dict.fromkeys(origin for _, _, origin in expand_sources(config_file, compose_key=compose_key)))
+
+
+# %%
+if test():
+    import tempfile
+
+    from IPython.display import display
+
+    with tempfile.TemporaryDirectory() as tmp_s:
+        t = Path(tmp_s).resolve()
+        (t / "parts").mkdir()
+        (t / "parts" / "a.yaml").write_text("a: 1\n", encoding="utf-8")
+        (t / "parts" / "b.yaml").write_text("b: 2\n", encoding="utf-8")
+        (t / "base.yaml").write_text("_compose: [parts/**]\nc: 3\n", encoding="utf-8")
+        (t / "main.yaml").write_text("_compose: [base.yaml, {hw: parts/a.yaml}]\nd: 4\n", encoding="utf-8")
+        override = MemoryFile("short.yaml", "_compose: [base.yaml]\nd: 5\n", base_dir=t)
+        used = files_used([t / "main.yaml", override])
+        assert used == [str(t / "parts" / "a.yaml"), str(t / "parts" / "b.yaml"), str(t / "base.yaml"),
+                        str(t / "main.yaml"), "short.yaml"]      # each file once, where it is first read
+        assert files_used(t / "parts" / "a.yaml") == [str(t / "parts" / "a.yaml")]
+        display(used)

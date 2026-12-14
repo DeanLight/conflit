@@ -6,6 +6,7 @@
     options:
       members:
         - load
+        - files_used
         - MemoryFile
         - show_yaml
         - pprint_python
